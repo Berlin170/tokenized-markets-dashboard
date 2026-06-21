@@ -79,7 +79,7 @@ async function fetchCandles(sym, rangeKey) {
     if (!Array.isArray(data)) return [];
     return data.map(c => ({ t: c.t, c: parseFloat(c.c) })).filter(c => Number.isFinite(c.c));
   } catch {
-    return [];
+    return null; // null = fetch failed (e.g. 502); [] = fetch succeeded with no data
   }
 }
 
@@ -93,11 +93,15 @@ const fmtVol = n => !n || !Number.isFinite(n) ? "--" : n >= 1e9 ? "$" + (n / 1e9
 
 function Logo({ sym, size = 22 }) {
   const domain = LOGO_DOMAIN[sym];
-  const [err, setErr] = useState(false);
-  if (!domain || err) {
+  // Two-stage fallback: Clearbit's real logo first, then Google's favicon
+  // service (rarely blocked, since blocking google.com breaks most sites),
+  // then a plain letter badge if both DNS-fail or 404.
+  const [stage, setStage] = useState(0);
+  if (!domain || stage >= 2) {
     return <div style={{ width: size, height: size, borderRadius: "50%", background: LINE, display: "flex", alignItems: "center", justifyContent: "center", fontSize: size * 0.42, fontWeight: 700, color: MUTE, flexShrink: 0 }}>{sym[0]}</div>;
   }
-  return <img src={`https://logo.clearbit.com/${domain}`} width={size} height={size} style={{ borderRadius: "50%", background: "#fff", objectFit: "contain", flexShrink: 0 }} onError={() => setErr(true)} alt={sym} />;
+  const src = stage === 0 ? `https://logo.clearbit.com/${domain}` : `https://www.google.com/s2/favicons?domain=${domain}&sz=64`;
+  return <img src={src} width={size} height={size} style={{ borderRadius: "50%", background: "#fff", objectFit: "contain", flexShrink: 0 }} onError={() => setStage(s => s + 1)} alt={sym} />;
 }
 
 function Sparkline({ data, color, w = 110, h = 34 }) {
@@ -166,13 +170,19 @@ function heatColor(pct, isStale) {
   return pct >= 0 ? `rgba(34,197,94,${0.12 + mag * 0.55})` : `rgba(239,68,68,${0.12 + mag * 0.55})`;
 }
 
-function CandleChart({ candles, compare, loading }) {
+function CandleChart({ candles, compare, loading, error }) {
   const W = 760, H = 260, padR = 54, padB = 22, padT = 10, padL = 6;
   const plotW = W - padL - padR, plotH = H - padT - padB;
   const svgRef = useRef(null);
   const [hoverIdx, setHoverIdx] = useState(null);
-  if (loading && (!candles || candles.length < 2)) {
+  if (loading && (!candles || candles.length < 2) && !error) {
     return <div style={{ height: H, display: "flex", alignItems: "center", justifyContent: "center", color: MUTE, fontSize: 12 }}>Loading chart...</div>;
+  }
+  if (error && (!candles || candles.length < 2)) {
+    return <div style={{ height: H, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", color: "#d97706", fontSize: 12, gap: 4 }}>
+      <span>Chart temporarily unavailable (GoldRush API error)</span>
+      <span style={{ fontSize: 10, color: MUTE }}>Retrying automatically...</span>
+    </div>;
   }
   if (!candles || candles.length < 2) {
     return <div style={{ height: H, display: "flex", alignItems: "center", justifyContent: "center", color: MUTE, fontSize: 12 }}>No chart data available</div>;
@@ -263,6 +273,7 @@ export default function App() {
   const [candleData, setCandleData] = useState([]);
   const [compareData, setCompareData] = useState([]);
   const [chartLoading, setChartLoading] = useState(false);
+  const [chartError, setChartError] = useState(false);
   const [searchVal, setSearchVal] = useState("");
   const [searchErr, setSearchErr] = useState(false);
   const historyRef = useRef({});
@@ -316,17 +327,30 @@ export default function App() {
   useEffect(() => {
     if (!selectedSym) return;
     let cancelled = false;
+    let retryTimer = null;
     const run = async () => {
       setChartLoading(true);
       const [c, cmp] = await Promise.all([
         fetchCandles(selectedSym, range),
         selectedSym !== "SP500" ? fetchCandles("SP500", range) : Promise.resolve([]),
       ]);
-      if (!cancelled) { setCandleData(c); setCompareData(cmp); setChartLoading(false); }
+      if (cancelled) return;
+      setChartLoading(false);
+      if (c === null) {
+        // Real fetch failure (e.g. 502) -- keep whatever chart we already
+        // have on screen rather than wiping it, flag the error, and retry
+        // sooner than the normal 60s cadence.
+        setChartError(true);
+        retryTimer = setTimeout(run, 8000);
+      } else {
+        setChartError(false);
+        setCandleData(c);
+        setCompareData(cmp === null ? [] : cmp);
+      }
     };
     run();
     const iv = setInterval(run, 60000);
-    return () => { cancelled = true; clearInterval(iv); };
+    return () => { cancelled = true; clearInterval(iv); if (retryTimer) clearTimeout(retryTimer); };
   }, [selectedSym, range]);
 
   const filtered = useMemo(() => {
@@ -480,7 +504,10 @@ export default function App() {
                     <span className="num" style={{ fontSize: 13, fontWeight: 700, color: selectedRow.pct >= 0 ? GREEN : RED }}>{selectedRow.pct >= 0 ? "▲" : "▼"} {fmtPct(selectedRow.pct)}</span>
                   )}
                 </div>
-                <div style={{ fontSize: 10, color: MUTE }}>{selectedRow?.label} · <span style={{ color: GOLD }}>compare: SP500 (normalized)</span></div>
+                <div style={{ fontSize: 10, color: MUTE }}>
+                  {selectedRow?.label} · <span style={{ color: GOLD }}>compare: SP500 (normalized)</span>
+                  {chartError && candleData.length >= 2 && <span style={{ color: "#d97706", marginLeft: 8 }}>⚠ data delayed, retrying</span>}
+                </div>
               </div>
             </div>
             <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
@@ -496,7 +523,7 @@ export default function App() {
               />
             </div>
           </div>
-          <CandleChart candles={candleData} compare={compareData} loading={chartLoading} />
+          <CandleChart candles={candleData} compare={compareData} loading={chartLoading} error={chartError} />
         </div>
       </div>
 
